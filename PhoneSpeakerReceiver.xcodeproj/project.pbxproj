@@ -189,7 +189,7 @@
 
 /* Begin XCConfigurationList section */
 		E00000000000000000000001 = {isa = XCConfigurationList; buildConfigurations = (E00000000000000000000011 /* Debug */, E00000000000000000000012 /* Release */); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-		E00000000000000000000002 = {isa = XCBuildConfigurationList; buildConfigurations = (E00000000000000000000013 /* Debug */, E00000000000000000000014 /* Release */); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		E00000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (E00000000000000000000013 /* Debug */, E00000000000000000000014 /* Release */); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 /* End XCConfigurationList section */
 	};
 	rootObject = A00000000000000000000002 /* Project object */;
