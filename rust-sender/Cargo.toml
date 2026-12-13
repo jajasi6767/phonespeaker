@@ -1,0 +1,12 @@
+[package]
+name = "phonespeaker-sender"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-low-latency Linux PipeWire/PulseAudio USB audio sender for PhoneSpeakerReceiver"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

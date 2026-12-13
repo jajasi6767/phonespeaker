@@ -1,0 +1,3 @@
+DEVELOPMENT_TEAM =
+PRODUCT_BUNDLE_IDENTIFIER = io.github.babayev03.phonespeaker
+#include? "Local.xcconfig"

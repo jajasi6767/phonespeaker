@@ -1,0 +1,7 @@
+build/
+DerivedData/
+*.ipa
+xcuserdata/
+build-sim/
+build-device/
+Config/Local.xcconfig

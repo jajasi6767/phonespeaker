@@ -1,0 +1,56 @@
+name: Build iOS 15 Unsigned IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-ios15:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          xcodebuild -version
+
+      - name: Build unsigned Release app (iOS 15.0 arm64)
+        run: |
+          xcodebuild \
+            -project PhoneSpeakerReceiver.xcodeproj \
+            -scheme PhoneSpeakerReceiver \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            ARCHS=arm64 \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Verify iOS 15.0 deployment target & arm64 binary
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/PhoneSpeakerReceiver.app"
+          MIN_OS=$(/usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP_PATH/Info.plist")
+          echo "MinimumOSVersion=$MIN_OS"
+          test "$MIN_OS" = "15.0"
+          file "$APP_PATH/PhoneSpeakerReceiver" | grep -q "arm64"
+
+      - name: Package IPA for TrollStore
+        run: |
+          rm -rf build/ipa PhoneSpeakerReceiver.ipa
+          mkdir -p build/ipa/Payload
+          ditto build/Build/Products/Release-iphoneos/PhoneSpeakerReceiver.app build/ipa/Payload/PhoneSpeakerReceiver.app
+          (cd build/ipa && zip -qry ../../PhoneSpeakerReceiver.ipa Payload)
+          ls -lh PhoneSpeakerReceiver.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoneSpeakerReceiver-iOS15-unsigned-ipa
+          path: PhoneSpeakerReceiver.ipa
+          if-no-files-found: error

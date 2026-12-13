@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>PC Speaker</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font-family: -apple-system, system-ui, sans-serif; background: #111; color: #eee;
+         display: flex; flex-direction: column; align-items: center; min-height: 100vh; box-sizing: border-box;
+         padding: 24px 20px calc(24px + env(safe-area-inset-bottom)); }
+  h1 { font-size: 22px; font-weight: 600; margin: 8px 0 4px; }
+  .sub { color: #999; font-size: 14px; margin-bottom: 28px; text-align: center; }
+  #btn { width: 180px; height: 180px; border-radius: 50%; border: none; background: #2a7cf6; color: #fff;
+         font-size: 22px; font-weight: 600; -webkit-tap-highlight-color: transparent; }
+  #btn.on { background: #1f9d55; }
+  #status { margin-top: 20px; font-size: 16px; min-height: 1.4em; text-align: center; }
+  .row { width: 100%; max-width: 420px; margin-top: 22px; }
+  label { display: flex; justify-content: space-between; font-size: 14px; color: #bbb; margin-bottom: 6px; }
+  input[type=range] { width: 100%; }
+  #stats { margin-top: 22px; font: 13px ui-monospace, Menlo, monospace; color: #888; text-align: center; line-height: 1.6; }
+  .tip { margin-top: auto; padding-top: 24px; font-size: 13px; color: #777; max-width: 420px; text-align: center; }
+</style>
+</head>
+<body>
+<h1>PC Speaker</h1>
+<div class="sub">Plays your PC's sound on this phone</div>
+<button id="btn">Start</button>
+<div id="status">Tap Start to play</div>
+<div class="row">
+  <label><span>Volume</span><span id="volv">100%</span></label>
+  <input id="vol" type="range" min="0" max="100" value="100">
+</div>
+<div class="row">
+  <label><span>Delay buffer</span><span id="latv">60 ms</span></label>
+  <input id="lat" type="range" min="20" max="400" step="10" value="60">
+</div>
+<div id="stats"></div>
+<div class="tip">Keep this page open and the screen on. If you hear crackles, raise the delay buffer.</div>
+<script>
+const $ = id => document.getElementById(id);
+let ctx = null, gain = null, ws = null, rate = 48000, nextTime = 0, running = false, retryTimer = null;
+let target = 0.06, gaps = 0, skips = 0, rtt = null, bytes = 0, lastPkt = 0;
+
+const saved = JSON.parse(localStorage.getItem('pcspk') || '{}');
+if (saved.vol != null) $('vol').value = saved.vol;
+if (saved.lat != null) $('lat').value = saved.lat;
+
+function applyUI() {
+  target = $('lat').value / 1000;
+  $('latv').textContent = $('lat').value + ' ms';
+  $('volv').textContent = $('vol').value + '%';
+  if (gain) gain.gain.value = $('vol').value / 100;
+}
+function save() { localStorage.setItem('pcspk', JSON.stringify({ vol: +$('vol').value, lat: +$('lat').value })); }
+$('vol').oninput = () => { applyUI(); save(); };
+$('lat').oninput = () => { applyUI(); save(); };
+applyUI();
+
+function setStatus(t) { $('status').textContent = t; }
+$('btn').onclick = () => running ? stop() : start();
+
+function start() {
+  // Play even when the ring/silent switch is on (iOS 16.4+).
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+  if (!ctx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    try { ctx = new AC({ latencyHint: 'interactive', sampleRate: rate }); } catch (e) { ctx = new AC(); }
+    gain = ctx.createGain();
+    gain.connect(ctx.destination);
+    applyUI();
+  }
+  // iOS unlock: play a tiny silent buffer inside the tap.
+  const b = ctx.createBuffer(1, 1, 22050), s = ctx.createBufferSource();
+  s.buffer = b; s.connect(ctx.destination); s.start(0);
+  ctx.resume();
+  running = true;
+  $('btn').textContent = 'Stop'; $('btn').classList.add('on');
+  connect();
+}
+
+function stop() {
+  running = false;
+  clearTimeout(retryTimer);
+  if (ws) { ws.onclose = null; ws.close(); ws = null; }
+  if (ctx) ctx.suspend();
+  $('btn').textContent = 'Start'; $('btn').classList.remove('on');
+  setStatus('Stopped');
+}
+
+function connect() {
+  setStatus('Connecting to PC…');
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => { setStatus('Connected – waiting for sound'); nextTime = 0; };
+  ws.onmessage = e => {
+    if (typeof e.data === 'string') {
+      if (e.data[0] === 'p') { rtt = performance.now() - parseFloat(e.data.slice(1)); return; }
+      try {
+        const m = JSON.parse(e.data);
+        if (m.error) { stop(); setStatus(m.error); return; }
+        if (m.rate) rate = m.rate;
+      } catch (_) {}
+      return;
+    }
+    play(e.data);
+  };
+  ws.onclose = () => {
+    ws = null;
+    if (running) { setStatus('Lost connection – retrying…'); retryTimer = setTimeout(connect, 1000); }
+  };
+}
+
+function play(buf) {
+  if (!ctx) return;
+  const s16 = new Int16Array(buf), n = s16.length >> 1;
+  if (!n) return;
+  const t = performance.now(), wasFlowing = t - lastPkt < 150;
+  bytes += buf.byteLength; lastPkt = t;
+  const now = ctx.currentTime, ahead = nextTime - now;
+  if (ahead < 0.003) {               // ran dry: restart with the chosen delay
+    if (wasFlowing && nextTime) gaps++;
+    nextTime = now + target;
+  } else if (ahead > target + 0.08) { // too far behind: skip to catch up
+    skips++;
+    return;
+  }
+  const ab = ctx.createBuffer(2, n, rate), L = ab.getChannelData(0), R = ab.getChannelData(1);
+  for (let i = 0, j = 0; i < n; i++, j += 2) { L[i] = s16[j] / 32768; R[i] = s16[j + 1] / 32768; }
+  const src = ctx.createBufferSource();
+  src.buffer = ab; src.connect(gain); src.start(nextTime);
+  nextTime += n / rate;
+}
+
+setInterval(() => {
+  if (!running) { $('stats').textContent = ''; return; }
+  const open = ws && ws.readyState === 1;
+  if (open) {
+    ws.send('p' + performance.now());
+    setStatus(performance.now() - lastPkt < 500 ? 'Playing PC sound' : 'Connected – PC is silent');
+  }
+  const buffered = ctx ? Math.max(0, nextTime - ctx.currentTime) * 1000 : 0;
+  $('stats').innerHTML = 'buffer ' + buffered.toFixed(0) + ' ms · network ' + (rtt == null ? '–' : (rtt / 2).toFixed(0)) +
+    ' ms<br>' + (bytes / 1024).toFixed(0) + ' KB/s · gaps ' + gaps + ' · skips ' + skips;
+  bytes = 0;
+}, 1000);
+
+// Resume after a phone call, Siri, or switching apps.
+document.addEventListener('visibilitychange', () => { if (!document.hidden && running && ctx) ctx.resume(); });
+document.addEventListener('touchend', () => { if (running && ctx && ctx.state !== 'running') ctx.resume(); });
+</script>
+</body>
+</html>

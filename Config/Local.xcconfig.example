@@ -1,0 +1,5 @@
+// Copy this file to Local.xcconfig. That file is ignored by Git.
+// Replace the examples with your Apple Developer team ID and a unique bundle ID.
+// Local values override Base.xcconfig for both Debug and Release builds.
+DEVELOPMENT_TEAM = ABCDE12345
+PRODUCT_BUNDLE_IDENTIFIER = com.yourname.phonespeaker
