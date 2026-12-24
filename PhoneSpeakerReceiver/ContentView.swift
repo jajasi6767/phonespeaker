@@ -93,6 +93,12 @@ struct ContentView: View {
                 Slider(value: $bufferMilliseconds, in: 5...200, step: 5)
                     .accessibilityLabel("Delay buffer")
                     .accessibilityValue("\(Int(bufferMilliseconds)) milliseconds")
+                if bufferMilliseconds <= 5 {
+                    Text("At 5 ms, dropouts can happen when the sender uses audio chunks of 8 ms or more. Use a smaller sender chunk or raise the buffer.")
+                        .font(.footnote)
+                        .foregroundColor(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Text(telemetryText)
                 .font(.footnote)

@@ -342,7 +342,6 @@ void psr_ring_render_planar(PsrRingBuffer *ring, uint32_t frame_count, float * r
             ring->last_target_ms = target_ms_val;
             ring->frac_pos = 0.0;
             ring->ema_fill = (double)avail;
-            ring->pi_integral = 0.0;
             ring->fade_in_remaining = PSR_FADE_FRAMES;
             ring->fade_from_l = ring->last_l;
             ring->fade_from_r = ring->last_r;
@@ -366,7 +365,6 @@ void psr_ring_render_planar(PsrRingBuffer *ring, uint32_t frame_count, float * r
             avail -= drop;
             ring->frac_pos = 0.0;
             ring->ema_fill = (double)avail;
-            ring->pi_integral = 0.0;
             ring->fade_in_remaining = PSR_FADE_FRAMES;
             atomic_fetch_add_explicit(&ring->dropped_frames_cons, drop, memory_order_relaxed);
         }
@@ -384,7 +382,6 @@ void psr_ring_render_planar(PsrRingBuffer *ring, uint32_t frame_count, float * r
         avail -= drop;
         ring->frac_pos = 0.0;
         ring->ema_fill = (double)avail;
-        ring->pi_integral = 0.0;
         ring->fade_in_remaining = PSR_FADE_FRAMES;
         atomic_fetch_add_explicit(&ring->dropped_frames_cons, drop, memory_order_relaxed);
     }
@@ -397,23 +394,22 @@ void psr_ring_render_planar(PsrRingBuffer *ring, uint32_t frame_count, float * r
     const double deadband_frames = (rate * 0.5) / 1000.0;
     const double err = ring->ema_fill - effective_target_frames;
     double ratio = 1.0;
+    const double kp = 0.8 / rate;
+    const double ki = 0.10 / rate;
+    const double integral_limit = 0.0005 * rate / 0.10;
 
     if (fabs(err) > deadband_frames) {
         const double active_err = (err > 0.0) ? (err - deadband_frames) : (err + deadband_frames);
-        const double kp = 0.8 / rate;
-        const double ki = 0.10 / rate;
-        ring->pi_integral += active_err * dt;
-        if (ring->pi_integral > 2000.0) ring->pi_integral = 2000.0;
-        if (ring->pi_integral < -2000.0) ring->pi_integral = -2000.0;
-        ratio = 1.0 + kp * active_err + ki * ring->pi_integral;
-        if (ratio > 1.002) ratio = 1.002;
-        if (ratio < 0.998) ratio = 0.998;
-    } else {
-        ring->pi_integral *= 0.98;
-        if (fabs(ring->pi_integral) < 1e-9) {
-            ring->pi_integral = 0.0;
+        if (active_err < 0.0) {
+            ring->pi_integral += active_err * dt;
+            if (ring->pi_integral < -integral_limit) ring->pi_integral = -integral_limit;
         }
+        ratio = 1.0 + kp * active_err + ki * ring->pi_integral;
+    } else {
+        ratio = 1.0 + ki * ring->pi_integral;
     }
+    if (ratio > 1.002) ratio = 1.002;
+    if (ratio < 0.998) ratio = 0.998;
 
     atomic_store_explicit(&ring->drift_ppm_scaled, (int32_t)llround((ratio - 1.0) * 1e8), memory_order_relaxed);
 
@@ -459,14 +455,14 @@ void psr_ring_render_planar(PsrRingBuffer *ring, uint32_t frame_count, float * r
         uint64_t consumed = 0;
         for (uint32_t i = 0; i < frame_count; i++) {
             uint64_t idx_base = (uint64_t)fpos;
-            if (idx_base + 3 >= avail) {
+            if (idx_base >= avail) {
                 break;
             }
             float t = (float)(fpos - (double)idx_base);
             uint64_t p1 = rp + idx_base;
             uint64_t p0 = (p1 > 0) ? (p1 - 1) : p1;
-            uint64_t p2 = p1 + 1;
-            uint64_t p3 = p1 + 2;
+            uint64_t p2 = (idx_base + 1 < avail) ? (p1 + 1) : p1;
+            uint64_t p3 = (idx_base + 2 < avail) ? (p1 + 2) : p2;
 
             float out_l = catmull_rom(src_l[p0 & mask], src_l[p1 & mask], src_l[p2 & mask], src_l[p3 & mask], t) * vol;
             float out_r = catmull_rom(src_r[p0 & mask], src_r[p1 & mask], src_r[p2 & mask], src_r[p3 & mask], t) * vol;
