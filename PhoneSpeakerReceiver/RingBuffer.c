@@ -25,7 +25,6 @@ struct PsrRingBuffer {
     /* Consumer-private DSP state (never touched by producer) */
     _Alignas(PSR_CACHELINE) double frac_pos;
     double ema_fill;
-    double pi_integral;
     double rate;
     float last_l;
     float last_r;
@@ -76,7 +75,6 @@ static uint64_t next_pow2(uint64_t v) {
 static void reset_consumer_dsp(PsrRingBuffer *ring) {
     ring->frac_pos = 0.0;
     ring->ema_fill = 0.0;
-    ring->pi_integral = 0.0;
     ring->last_l = 0.0f;
     ring->last_r = 0.0f;
     ring->fade_from_l = 0.0f;
@@ -386,7 +384,7 @@ void psr_ring_render_planar(PsrRingBuffer *ring, uint32_t frame_count, float * r
         atomic_fetch_add_explicit(&ring->dropped_frames_cons, drop, memory_order_relaxed);
     }
 
-    /* Clock drift PI controller with +/- 0.5 ms deadband */
+    /* Clock drift P controller with +/- 0.5 ms deadband */
     const double dt = (double)frame_count / rate;
     const double alpha = 1.0 - exp(-dt / 0.5); /* tau = 0.5 s */
     ring->ema_fill += alpha * (((double)avail - ring->frac_pos) - ring->ema_fill);
@@ -394,22 +392,14 @@ void psr_ring_render_planar(PsrRingBuffer *ring, uint32_t frame_count, float * r
     const double deadband_frames = (rate * 0.5) / 1000.0;
     const double err = ring->ema_fill - effective_target_frames;
     double ratio = 1.0;
-    const double kp = 0.8 / rate;
-    const double ki = 0.10 / rate;
-    const double integral_limit = 0.0005 * rate / 0.10;
 
     if (fabs(err) > deadband_frames) {
         const double active_err = (err > 0.0) ? (err - deadband_frames) : (err + deadband_frames);
-        if (active_err < 0.0) {
-            ring->pi_integral += active_err * dt;
-            if (ring->pi_integral < -integral_limit) ring->pi_integral = -integral_limit;
-        }
-        ratio = 1.0 + kp * active_err + ki * ring->pi_integral;
-    } else {
-        ratio = 1.0 + ki * ring->pi_integral;
+        const double kp = 0.8 / rate;
+        ratio = 1.0 + kp * active_err;
+        if (ratio > 1.002) ratio = 1.002;
+        if (ratio < 0.998) ratio = 0.998;
     }
-    if (ratio > 1.002) ratio = 1.002;
-    if (ratio < 0.998) ratio = 0.998;
 
     atomic_store_explicit(&ring->drift_ppm_scaled, (int32_t)llround((ratio - 1.0) * 1e8), memory_order_relaxed);
 
@@ -545,9 +535,15 @@ void psr_ring_get_stats(const PsrRingBuffer *ring, PsrAudioStats *out_stats) {
                      + atomic_load_explicit(&r->dropped_frames_cons, memory_order_relaxed);
     uint64_t underruns = atomic_load_explicit(&r->underruns, memory_order_relaxed);
     uint64_t io_ns = atomic_load_explicit(&r->io_ns, memory_order_relaxed);
+    int32_t target_ms_val = atomic_load_explicit(&r->target_ms, memory_order_relaxed);
     int32_t drift_scaled = atomic_load_explicit(&r->drift_ppm_scaled, memory_order_relaxed);
 
+    const double target_frames = (rate * (double)target_ms_val) / 1000.0;
+    const double io_frames_at_rate = rate * ((double)io_ns / 1e9);
+    const double effective_target_frames = fmax(target_frames, io_frames_at_rate * 1.5);
+
     out_stats->buffered_ms = ((double)avail * 1000.0) / rate;
+    out_stats->target_ms = (effective_target_frames * 1000.0) / rate;
     out_stats->io_ms = (double)io_ns / 1e6;
     out_stats->drift_ppm = (double)drift_scaled / 100.0;
     out_stats->dropped_ms = ((double)dropped * 1000.0) / rate;

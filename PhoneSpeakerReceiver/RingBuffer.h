@@ -25,6 +25,7 @@ typedef struct PsrRingBuffer PsrRingBuffer;
 
 typedef struct PsrAudioStats {
     double buffered_ms;
+    double target_ms;
     double io_ms;
     double drift_ppm;
     double dropped_ms;

@@ -5,6 +5,7 @@ import SwiftUI
 
 struct AudioStatistics {
     let bufferedMilliseconds: Double
+    let targetMilliseconds: Double
     let ioMilliseconds: Double
     let driftPPM: Double
     let droppedMilliseconds: Double
@@ -128,6 +129,7 @@ final class AudioPlayer: ObservableObject {
         psr_ring_get_stats(ring, &raw)
         return AudioStatistics(
             bufferedMilliseconds: raw.buffered_ms,
+            targetMilliseconds: raw.target_ms,
             ioMilliseconds: raw.io_ms,
             driftPPM: raw.drift_ppm,
             droppedMilliseconds: raw.dropped_ms,

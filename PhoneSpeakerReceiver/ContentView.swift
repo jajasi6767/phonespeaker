@@ -3,6 +3,7 @@ import SwiftUI
 private final class PlaybackMeter: ObservableObject {
     @Published var statistics = AudioStatistics(
         bufferedMilliseconds: 0,
+        targetMilliseconds: 8,
         ioMilliseconds: 5.33,
         driftPPM: 0,
         droppedMilliseconds: 0,
@@ -51,10 +52,11 @@ struct ContentView: View {
 
     private var telemetryText: String {
         let buf = Int(meter.statistics.bufferedMilliseconds.rounded())
+        let target = String(format: "%.1f", meter.statistics.targetMilliseconds)
         let io = String(format: "%.2f", meter.statistics.ioMilliseconds)
         let drift = Int(meter.statistics.driftPPM.rounded())
         let dropped = Int(meter.statistics.droppedMilliseconds.rounded())
-        return "Buffered: \(buf) ms · IO: \(io) ms · Drift: \(drift) ppm · Underruns: \(meter.statistics.underruns) · Dropped: \(dropped) ms"
+        return "Buffered: \(buf) ms · Target: \(target) ms · IO: \(io) ms · Drift: \(drift) ppm · Underruns: \(meter.statistics.underruns) · Dropped: \(dropped) ms"
     }
 
     var body: some View {
@@ -94,7 +96,7 @@ struct ContentView: View {
                     .accessibilityLabel("Delay buffer")
                     .accessibilityValue("\(Int(bufferMilliseconds)) milliseconds")
                 if bufferMilliseconds <= 5 {
-                    Text("At 5 ms, dropouts can happen when the sender uses audio chunks of 8 ms or more. Use a smaller sender chunk or raise the buffer.")
+                    Text("At 5 ms, audio can drop out if the sender sends chunks of 8 ms or more. Lower --chunk-ms on the sender or raise this buffer.")
                         .font(.footnote)
                         .foregroundColor(.orange)
                         .fixedSize(horizontal: false, vertical: true)
