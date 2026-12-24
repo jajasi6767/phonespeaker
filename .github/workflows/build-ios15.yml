@@ -6,7 +6,7 @@ on:
 
 jobs:
   build-ios15:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
 
     steps:
       - name: Checkout repository
