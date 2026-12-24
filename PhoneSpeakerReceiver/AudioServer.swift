@@ -183,7 +183,6 @@ final class AudioServer: ObservableObject {
     private func parseBuffer(_ ptr: UnsafePointer<UInt8>, count: Int, from current: NWConnection) -> Int {
         var offset = 0
         var sawPCM = false
-        let frameBytes = channels * 2
 
         while count - offset >= 4 {
             let length = Int(ptr[offset]) << 24
@@ -207,6 +206,7 @@ final class AudioServer: ObservableObject {
                 let payloadData = Data(bytes: payloadPtr, count: payloadLen)
                 handleFormat(payloadData)
             case 2:
+                let frameBytes = channels * 2
                 let frames = payloadLen / frameBytes
                 if frames > 0 {
                     audio.appendPCMBytes(payloadPtr, frameCount: frames, channels: channels)

@@ -14,7 +14,7 @@ struct AudioStatistics {
 final class AudioPlayer: ObservableObject {
     @Published private(set) var issue: String?
 
-    private let controlQueue = DispatchQueue(label: "com.phonespeaker.audio-control", qos: .userInitiated)
+    private let controlQueue = DispatchQueue(label: "com.phonespeaker.audio-control", qos: .userInteractive)
     private let ring: OpaquePointer
     private var audioUnit: AudioUnit?
     private var streamRate = 48_000.0
@@ -119,7 +119,7 @@ final class AudioPlayer: ObservableObject {
 
     func setControls(volume: Double, bufferMilliseconds: Double) {
         let clampedVol = Float(min(1.0, max(0.0, volume)))
-        let clampedDelay = Int32(min(200.0, max(10.0, bufferMilliseconds)).rounded())
+        let clampedDelay = Int32(min(200.0, max(5.0, bufferMilliseconds)).rounded())
         psr_ring_set_controls(ring, clampedVol, clampedDelay)
     }
 
@@ -146,7 +146,7 @@ final class AudioPlayer: ObservableObject {
             if sessionNeedsConfiguration {
                 try session.setCategory(.playback, mode: .measurement, options: [])
                 try session.setPreferredSampleRate(streamRate)
-                try session.setPreferredIOBufferDuration(256.0 / 48_000.0)
+                try session.setPreferredIOBufferDuration(min(0.005, 32.0 / streamRate))
                 sessionNeedsConfiguration = false
             }
             if !isRunning {
@@ -154,6 +154,7 @@ final class AudioPlayer: ObservableObject {
                 if audioUnit == nil {
                     try createAndInitializeUnit()
                 }
+                psr_ring_set_io_duration(ring, session.ioBufferDuration)
                 let status = AudioOutputUnitStart(audioUnit!)
                 if status != noErr {
                     throw NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [

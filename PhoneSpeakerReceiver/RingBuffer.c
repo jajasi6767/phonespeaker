@@ -29,7 +29,10 @@ struct PsrRingBuffer {
     double rate;
     float last_l;
     float last_r;
+    float fade_from_l;
+    float fade_from_r;
     uint32_t fade_in_remaining;
+    int32_t last_target_ms;
     bool priming;
 
     /* Control parameters (written by UI/network, read by producer/consumer) */
@@ -76,7 +79,10 @@ static void reset_consumer_dsp(PsrRingBuffer *ring) {
     ring->pi_integral = 0.0;
     ring->last_l = 0.0f;
     ring->last_r = 0.0f;
+    ring->fade_from_l = 0.0f;
+    ring->fade_from_r = 0.0f;
     ring->fade_in_remaining = 0;
+    ring->last_target_ms = atomic_load_explicit(&ring->target_ms, memory_order_relaxed);
     ring->priming = true;
     atomic_store_explicit(&ring->drift_ppm_scaled, 0, memory_order_relaxed);
 }
@@ -173,7 +179,7 @@ void psr_ring_set_controls(PsrRingBuffer *ring, float volume, int32_t target_ms)
     }
     if (volume < 0.0f) volume = 0.0f;
     if (volume > 1.0f) volume = 1.0f;
-    if (target_ms < 10) target_ms = 10;
+    if (target_ms < 5) target_ms = 5;
     if (target_ms > 200) target_ms = 200;
 
     atomic_store_explicit(&ring->volume_bits, float_to_bits(volume), memory_order_relaxed);
@@ -202,6 +208,37 @@ uint64_t psr_ring_get_last_pcm_ns(const PsrRingBuffer *ring) {
     return atomic_load_explicit(&((PsrRingBuffer *)ring)->last_pcm_ns, memory_order_relaxed);
 }
 
+static inline void convert_s16_to_planar(
+    float * restrict dst_l,
+    float * restrict dst_r,
+    const uint8_t * restrict src,
+    size_t count,
+    int32_t channels)
+{
+    const float scale = 3.0517578125e-5f; /* 1.0f / 32768.0f */
+    if (channels == 2) {
+        const uint8_t *p = src;
+        for (size_t i = 0; i < count; i++) {
+            int16_t s_l, s_r;
+            memcpy(&s_l, p, 2);
+            memcpy(&s_r, p + 2, 2);
+            dst_l[i] = (float)s_l * scale;
+            dst_r[i] = (float)s_r * scale;
+            p += 4;
+        }
+    } else {
+        const uint8_t *p = src;
+        for (size_t i = 0; i < count; i++) {
+            int16_t s_m;
+            memcpy(&s_m, p, 2);
+            float v = (float)s_m * scale;
+            dst_l[i] = v;
+            dst_r[i] = v;
+            p += 2;
+        }
+    }
+}
+
 void psr_ring_write_s16(PsrRingBuffer *ring, const uint8_t *data, size_t frame_count, int32_t channels) {
     if (!ring || !data || frame_count == 0 || (channels != 1 && channels != 2)) {
         return;
@@ -209,6 +246,10 @@ void psr_ring_write_s16(PsrRingBuffer *ring, const uint8_t *data, size_t frame_c
 
     uint64_t wp = atomic_load_explicit(&ring->write_pos, memory_order_relaxed);
     uint64_t rp = atomic_load_explicit(&ring->read_pos, memory_order_acquire);
+    uint64_t discard_until = atomic_load_explicit(&ring->discard_until_pos, memory_order_acquire);
+    if (discard_until > rp) {
+        rp = (discard_until < wp) ? discard_until : wp;
+    }
     uint64_t cap = ring->capacity;
     uint64_t mask = ring->mask;
 
@@ -232,32 +273,22 @@ void psr_ring_write_s16(PsrRingBuffer *ring, const uint8_t *data, size_t frame_c
         atomic_fetch_add_explicit(&ring->dropped_frames_prod, skip_head, memory_order_relaxed);
     }
 
-    const float scale = 3.0517578125e-5f; /* 1.0f / 32768.0f */
     float * restrict dst_l = ring->left;
     float * restrict dst_r = ring->right;
     const size_t frame_bytes = (size_t)channels * 2;
     const uint8_t *src = data + skip_head * frame_bytes;
 
-    if (channels == 2) {
-        for (size_t i = 0; i < to_write; i++) {
-            int16_t s_l, s_r;
-            memcpy(&s_l, src, 2);
-            memcpy(&s_r, src + 2, 2);
-            uint64_t idx = (wp + i) & mask;
-            dst_l[idx] = (float)s_l * scale;
-            dst_r[idx] = (float)s_r * scale;
-            src += 4;
+    uint64_t idx = wp & mask;
+    size_t remaining = to_write;
+    while (remaining > 0) {
+        size_t segment = (size_t)(cap - idx);
+        if (segment > remaining) {
+            segment = remaining;
         }
-    } else {
-        for (size_t i = 0; i < to_write; i++) {
-            int16_t s_m;
-            memcpy(&s_m, src, 2);
-            float v = (float)s_m * scale;
-            uint64_t idx = (wp + i) & mask;
-            dst_l[idx] = v;
-            dst_r[idx] = v;
-            src += 2;
-        }
+        convert_s16_to_planar(dst_l + idx, dst_r + idx, src, segment, channels);
+        src += segment * frame_bytes;
+        remaining -= segment;
+        idx = 0;
     }
 
     atomic_store_explicit(&ring->write_pos, wp + (uint64_t)to_write, memory_order_release);
@@ -290,21 +321,31 @@ void psr_ring_render_planar(PsrRingBuffer *ring, uint32_t frame_count, float * r
 
     uint64_t avail = (wp >= rp) ? (wp - rp) : 0;
     const double rate = ring->rate;
+    const uint64_t cap = ring->capacity;
+    const uint64_t mask = ring->mask;
     const int32_t target_ms_val = atomic_load_explicit(&ring->target_ms, memory_order_relaxed);
     const double target_frames = (rate * (double)target_ms_val) / 1000.0;
-    const double io_ms = (double)atomic_load_explicit(&ring->io_ns, memory_order_relaxed) / 1e6;
+    const uint64_t io_frames = atomic_load_explicit(&ring->io_ns, memory_order_relaxed);
+    const double io_ms = (double)io_frames / 1e6;
     const float vol = bits_to_float(atomic_load_explicit(&ring->volume_bits, memory_order_relaxed));
 
-    const double priming_ms = fmax((double)target_ms_val, io_ms + 4.0);
-    const uint64_t priming_frames = (uint64_t)ceil((rate * priming_ms) / 1000.0);
+    /* The 5 ms minimum target is honored directly. Only a hardware I/O slice
+       longer than the requested target raises the effective floor, because a
+       callback can only be filled if one full slice is buffered. */
+    const double io_frames_at_rate = rate * ((double)io_frames / 1e9);
+    const double effective_target_frames = fmax(target_frames, io_frames_at_rate * 1.5);
+    const uint64_t priming_frames = (uint64_t)ceil(effective_target_frames);
 
     if (ring->priming) {
         if (avail >= priming_frames) {
             ring->priming = false;
+            ring->last_target_ms = target_ms_val;
             ring->frac_pos = 0.0;
             ring->ema_fill = (double)avail;
             ring->pi_integral = 0.0;
             ring->fade_in_remaining = PSR_FADE_FRAMES;
+            ring->fade_from_l = ring->last_l;
+            ring->fade_from_r = ring->last_r;
         } else {
             memset(left_out, 0, (size_t)frame_count * sizeof(float));
             memset(right_out, 0, (size_t)frame_count * sizeof(float));
@@ -312,14 +353,15 @@ void psr_ring_render_planar(PsrRingBuffer *ring, uint32_t frame_count, float * r
         }
     }
 
-    /* Strict burst cap: target + max(20 ms, 3 * io_ms) */
-    const double cap_ms = (double)target_ms_val + fmax(20.0, 3.0 * io_ms);
-    const uint64_t cap_frames = (uint64_t)ceil((rate * cap_ms) / 1000.0);
-    if (avail > cap_frames) {
-        uint64_t target_u = (uint64_t)llround(target_frames);
-        if (target_u < 64) target_u = 64;
-        if (avail > target_u) {
+    const uint64_t target_u = (uint64_t)llround(effective_target_frames);
+
+    if (target_ms_val != ring->last_target_ms) {
+        const bool lowered = target_ms_val < ring->last_target_ms;
+        ring->last_target_ms = target_ms_val;
+        if (lowered && avail > target_u) {
             uint64_t drop = avail - target_u;
+            ring->fade_from_l = ring->last_l;
+            ring->fade_from_r = ring->last_r;
             rp += drop;
             avail -= drop;
             ring->frac_pos = 0.0;
@@ -330,13 +372,30 @@ void psr_ring_render_planar(PsrRingBuffer *ring, uint32_t frame_count, float * r
         }
     }
 
-    /* Clock drift PI controller with +/- 0.75 ms deadband */
+    /* Strict bounded burst cap: target + max(5 ms, 2 * hardware slice). */
+    const double effective_target_ms = (effective_target_frames * 1000.0) / rate;
+    const double cap_ms = effective_target_ms + fmax(5.0, 2.0 * io_ms);
+    const uint64_t cap_frames = (uint64_t)ceil((rate * cap_ms) / 1000.0);
+    if (avail > cap_frames && avail > target_u) {
+        uint64_t drop = avail - target_u;
+        ring->fade_from_l = ring->last_l;
+        ring->fade_from_r = ring->last_r;
+        rp += drop;
+        avail -= drop;
+        ring->frac_pos = 0.0;
+        ring->ema_fill = (double)avail;
+        ring->pi_integral = 0.0;
+        ring->fade_in_remaining = PSR_FADE_FRAMES;
+        atomic_fetch_add_explicit(&ring->dropped_frames_cons, drop, memory_order_relaxed);
+    }
+
+    /* Clock drift PI controller with +/- 0.5 ms deadband */
     const double dt = (double)frame_count / rate;
     const double alpha = 1.0 - exp(-dt / 0.5); /* tau = 0.5 s */
     ring->ema_fill += alpha * (((double)avail - ring->frac_pos) - ring->ema_fill);
 
-    const double deadband_frames = (rate * 0.75) / 1000.0;
-    const double err = ring->ema_fill - target_frames;
+    const double deadband_frames = (rate * 0.5) / 1000.0;
+    const double err = ring->ema_fill - effective_target_frames;
     double ratio = 1.0;
 
     if (fabs(err) > deadband_frames) {
@@ -360,16 +419,33 @@ void psr_ring_render_planar(PsrRingBuffer *ring, uint32_t frame_count, float * r
 
     const float * restrict src_l = ring->left;
     const float * restrict src_r = ring->right;
-    const uint64_t mask = ring->mask;
     uint32_t rendered = 0;
 
     if (ratio == 1.0 && ring->frac_pos == 0.0) {
-        /* Bit-exact zero-resampling NEON-vectorizable fast path */
+        /* Bit-exact zero-resampling fast path with contiguous wrap segments */
         uint32_t to_copy = (avail < (uint64_t)frame_count) ? (uint32_t)avail : frame_count;
-        for (uint32_t i = 0; i < to_copy; i++) {
-            uint64_t idx = (rp + i) & mask;
-            left_out[i] = src_l[idx] * vol;
-            right_out[i] = src_r[idx] * vol;
+        uint64_t idx = rp & mask;
+        uint32_t done = 0;
+        while (done < to_copy) {
+            uint32_t segment = (uint32_t)(cap - idx);
+            if (segment > to_copy - done) {
+                segment = to_copy - done;
+            }
+            if (vol == 1.0f) {
+                memcpy(left_out + done, src_l + idx, (size_t)segment * sizeof(float));
+                memcpy(right_out + done, src_r + idx, (size_t)segment * sizeof(float));
+            } else {
+                const float * restrict sl = src_l + idx;
+                const float * restrict sr = src_r + idx;
+                float * restrict ol = left_out + done;
+                float * restrict orr = right_out + done;
+                for (uint32_t i = 0; i < segment; i++) {
+                    ol[i] = sl[i] * vol;
+                    orr[i] = sr[i] * vol;
+                }
+            }
+            done += segment;
+            idx = 0;
         }
         if (to_copy > 0) {
             ring->last_l = left_out[to_copy - 1];
@@ -382,7 +458,7 @@ void psr_ring_render_planar(PsrRingBuffer *ring, uint32_t frame_count, float * r
         double fpos = ring->frac_pos;
         uint64_t consumed = 0;
         for (uint32_t i = 0; i < frame_count; i++) {
-            uint64_t idx_base = (uint64_t)floor(fpos);
+            uint64_t idx_base = (uint64_t)fpos;
             if (idx_base + 3 >= avail) {
                 break;
             }
@@ -403,7 +479,7 @@ void psr_ring_render_planar(PsrRingBuffer *ring, uint32_t frame_count, float * r
             fpos += ratio;
             rendered++;
         }
-        consumed = (uint64_t)floor(fpos);
+        consumed = (uint64_t)fpos;
         if (consumed > avail) {
             consumed = avail;
         }
@@ -411,16 +487,30 @@ void psr_ring_render_planar(PsrRingBuffer *ring, uint32_t frame_count, float * r
         ring->frac_pos = fpos - (double)consumed;
     }
 
-    /* Smooth anti-click fade-in after priming or burst drop */
+    /* Smooth crossfade from the previous sample after priming or a buffer trim */
     if (ring->fade_in_remaining > 0 && rendered > 0) {
         uint32_t n = (rendered < ring->fade_in_remaining) ? rendered : ring->fade_in_remaining;
         uint32_t start_step = PSR_FADE_FRAMES - ring->fade_in_remaining;
+        const float fl = ring->fade_from_l;
+        const float fr = ring->fade_from_r;
         for (uint32_t i = 0; i < n; i++) {
             float g = (float)(start_step + i + 1) / (float)PSR_FADE_FRAMES;
-            left_out[i] *= g;
-            right_out[i] *= g;
+            float inv = 1.0f - g;
+            left_out[i] = fl * inv + left_out[i] * g;
+            right_out[i] = fr * inv + right_out[i] * g;
         }
         ring->fade_in_remaining -= n;
+        if (rendered <= n) {
+            ring->last_l = left_out[rendered - 1];
+            ring->last_r = right_out[rendered - 1];
+        }
+        if (ring->fade_in_remaining > 0) {
+            ring->fade_from_l = ring->last_l;
+            ring->fade_from_r = ring->last_r;
+        } else {
+            ring->fade_from_l = 0.0f;
+            ring->fade_from_r = 0.0f;
+        }
     }
 
     /* Underrun handling: smooth fade-out to zero, then re-enter priming */
@@ -445,7 +535,6 @@ void psr_ring_render_planar(PsrRingBuffer *ring, uint32_t frame_count, float * r
 
     atomic_store_explicit(&ring->read_pos, rp, memory_order_release);
 }
-
 void psr_ring_get_stats(const PsrRingBuffer *ring, PsrAudioStats *out_stats) {
     if (!ring || !out_stats) {
         return;

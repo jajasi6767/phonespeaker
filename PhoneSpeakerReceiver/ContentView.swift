@@ -90,7 +90,7 @@ struct ContentView: View {
                     Text("\(Int(bufferMilliseconds)) ms")
                         .foregroundColor(.secondary)
                 }
-                Slider(value: $bufferMilliseconds, in: 10...200, step: 5)
+                Slider(value: $bufferMilliseconds, in: 5...200, step: 5)
                     .accessibilityLabel("Delay buffer")
                     .accessibilityValue("\(Int(bufferMilliseconds)) milliseconds")
             }
