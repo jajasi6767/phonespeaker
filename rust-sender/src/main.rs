@@ -17,10 +17,11 @@ extern "C" fn handle_signal(_sig: i32) {
 #[cfg(target_os = "linux")]
 mod sys {
     use std::os::raw::{c_int, c_uint, c_void};
+    #[cfg(all(has_pipewire, target_os = "linux"))]
+    use super::{ErrorKind, Ordering, STOP_REQUESTED};
 
     pub const F_SETPIPE_SZ: c_int = 1031;
     pub const MCL_CURRENT: c_int = 1;
-    pub const MCL_FUTURE: c_int = 2;
 
     pub const SOL_SOCKET: c_int = 1;
     pub const SO_SNDBUF: c_int = 7;
@@ -36,7 +37,6 @@ mod sys {
 
     pub const IPPROTO_TCP: c_int = 6;
     pub const TCP_NODELAY: c_int = 1;
-    pub const TCP_QUICKACK: c_int = 12;
     pub const TCP_NOTSENT_LOWAT: c_int = 25;
 
     pub const SCHED_FIFO: c_int = 1;
@@ -117,7 +117,7 @@ mod sys {
     }
 
     pub fn lock_memory() -> bool {
-        unsafe { mlockall(MCL_CURRENT | MCL_FUTURE) == 0 }
+        unsafe { mlockall(MCL_CURRENT) == 0 }
     }
 
     pub fn is_realtime_scheduler() -> bool {
@@ -128,6 +128,66 @@ mod sys {
     pub fn try_realtime(priority: c_int) -> bool {
         let param = SchedParam { sched_priority: priority };
         unsafe { sched_setscheduler(0, SCHED_FIFO, &param) == 0 }
+    }
+
+    #[cfg(all(has_pipewire, target_os = "linux"))]
+    pub const EFD_CLOEXEC: c_int = 0o2000000;
+
+    #[cfg(all(has_pipewire, target_os = "linux"))]
+    extern "C" {
+        pub fn eventfd(initval: c_uint, flags: c_int) -> c_int;
+        pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        pub fn close(fd: c_int) -> c_int;
+    }
+
+    #[cfg(all(has_pipewire, target_os = "linux"))]
+    pub fn create_eventfd() -> std::io::Result<c_int> {
+        let fd = unsafe { eventfd(0, EFD_CLOEXEC) };
+        if fd < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(fd)
+        }
+    }
+
+    #[cfg(all(has_pipewire, target_os = "linux"))]
+    pub fn signal_eventfd(fd: c_int) {
+        let value: u64 = 1;
+        unsafe {
+            write(fd, (&value as *const u64).cast::<c_void>(), std::mem::size_of::<u64>());
+        }
+    }
+
+    #[cfg(all(has_pipewire, target_os = "linux"))]
+    pub fn wait_eventfd(fd: c_int) -> std::io::Result<()> {
+        let mut value: u64 = 0;
+        loop {
+            let res = unsafe {
+                read(fd, (&mut value as *mut u64).cast::<c_void>(), std::mem::size_of::<u64>())
+            };
+            if res == std::mem::size_of::<u64>() as isize {
+                return Ok(());
+            }
+            if res < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    if STOP_REQUESTED.load(Ordering::Relaxed) {
+                        return Err(err);
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+            return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "eventfd read"));
+        }
+    }
+
+    #[cfg(all(has_pipewire, target_os = "linux"))]
+    pub fn close_fd(fd: c_int) {
+        unsafe {
+            close(fd);
+        }
     }
 }
 
@@ -142,11 +202,30 @@ mod sys {
     pub fn try_realtime(_priority: c_int) -> bool { false }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Auto,
+    PipeWire,
+    Parec,
+}
+
+impl Backend {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" => Ok(Backend::Auto),
+            "pipewire" => Ok(Backend::PipeWire),
+            "parec" => Ok(Backend::Parec),
+            _ => Err("--backend must be auto, pipewire or parec".to_string()),
+        }
+    }
+}
+
 struct Config {
     host: String,
     port: u16,
     usb: bool,
     source: String,
+    backend: Backend,
     rate: u32,
     channels: u16,
     chunk_ms: u32,
@@ -167,6 +246,7 @@ impl Default for Config {
             port: 8766,
             usb: false,
             source: "@DEFAULT_MONITOR@".to_string(),
+            backend: Backend::Auto,
             rate: 48_000,
             channels: 2,
             chunk_ms: 2,
@@ -190,6 +270,7 @@ fn print_usage() {
          \x20 --port <port>                Target TCP port (default: 8766)\n\
          \x20 --usb                        Connect directly through usbmuxd (/var/run/usbmuxd)\n\
          \x20 --source <name>              Pulse/PipeWire source (default: @DEFAULT_MONITOR@)\n\
+         \x20 --backend <auto|pipewire|parec> Capture backend (default: auto)\n\
          \x20 --rate <hz>                  Sample rate (default: 48000)\n\
          \x20 --channels <1|2>             Channel count (default: 2)\n\
          \x20 --chunk-ms <ms>              Packet size in ms (default: 2)\n\
@@ -226,6 +307,7 @@ fn parse_args() -> Result<Config, String> {
             "--port" => cfg.port = next_val(&mut i, flag)?.parse().map_err(|_| "Invalid --port")?,
             "--usb" => cfg.usb = true,
             "--source" => cfg.source = next_val(&mut i, flag)?,
+            "--backend" => cfg.backend = Backend::parse(&next_val(&mut i, flag)?)?,
             "--rate" => cfg.rate = next_val(&mut i, flag)?.parse().map_err(|_| "Invalid --rate")?,
             "--channels" => cfg.channels = next_val(&mut i, flag)?.parse().map_err(|_| "Invalid --channels")?,
             "--chunk-ms" => cfg.chunk_ms = next_val(&mut i, flag)?.parse().map_err(|_| "Invalid --chunk-ms")?,
@@ -277,7 +359,6 @@ fn configure_tcp_socket(stream: &TcpStream, is_v6: bool, chunk_bytes: usize) {
     {
         let sndbuf = (((chunk_bytes * 4 + 4095) / 4096) * 4096).max(4096) as i32;
         sys::set_sock_int(fd, sys::IPPROTO_TCP, sys::TCP_NODELAY, 1);
-        sys::set_sock_int(fd, sys::IPPROTO_TCP, sys::TCP_QUICKACK, 1);
         sys::set_sock_int(fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT, (chunk_bytes.max(1) * 2) as i32);
         sys::set_sock_int(fd, sys::SOL_SOCKET, sys::SO_SNDBUF, sndbuf);
         sys::set_sock_int(fd, sys::SOL_SOCKET, sys::SO_PRIORITY, 6);
@@ -392,8 +473,440 @@ fn run_session(cfg: &Config, addr: SocketAddr) -> io::Result<()> {
     let (frames_per_chunk, chunk_bytes) = calc_chunk(cfg);
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
     configure_tcp_socket(&stream, addr.is_ipv6(), chunk_bytes);
-    let fd = stream.as_raw_fd();
-    run_session_stream(cfg, &mut stream, &addr.to_string(), frames_per_chunk, chunk_bytes, Some(fd))
+    run_session_stream(cfg, &mut stream, &addr.to_string(), frames_per_chunk, chunk_bytes)
+}
+
+#[cfg(all(has_pipewire, target_os = "linux"))]
+mod native {
+    use super::*;
+    use std::cell::UnsafeCell;
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int, c_void};
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    struct ByteRing {
+        buf: UnsafeCell<Box<[u8]>>,
+        cap: usize,
+        mask: usize,
+        write_pos: AtomicU64,
+        read_pos: AtomicU64,
+        dropped_bytes: AtomicU64,
+    }
+
+    unsafe impl Sync for ByteRing {}
+
+    impl ByteRing {
+        fn new(min_bytes: usize) -> Self {
+            let cap = min_bytes.max(4096).next_power_of_two();
+            Self {
+                buf: UnsafeCell::new(vec![0u8; cap].into_boxed_slice()),
+                cap,
+                mask: cap - 1,
+                write_pos: AtomicU64::new(0),
+                read_pos: AtomicU64::new(0),
+                dropped_bytes: AtomicU64::new(0),
+            }
+        }
+
+        fn available(&self) -> usize {
+            let wp = self.write_pos.load(Ordering::Acquire);
+            let rp = self.read_pos.load(Ordering::Relaxed);
+            wp.saturating_sub(rp) as usize
+        }
+
+        fn push(&self, data: &[u8]) -> bool {
+            if data.is_empty() {
+                return true;
+            }
+            let wp = self.write_pos.load(Ordering::Relaxed);
+            let rp = self.read_pos.load(Ordering::Acquire);
+            let used = wp.saturating_sub(rp) as usize;
+            let free = self.cap.saturating_sub(used);
+            if data.len() > free {
+                self.dropped_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+                return false;
+            }
+            let start = (wp as usize) & self.mask;
+            let first = data.len().min(self.cap - start);
+            unsafe {
+                let base = (*self.buf.get()).as_mut_ptr();
+                ptr::copy_nonoverlapping(data.as_ptr(), base.add(start), first);
+                if first < data.len() {
+                    ptr::copy_nonoverlapping(data.as_ptr().add(first), base, data.len() - first);
+                }
+            }
+            self.write_pos.store(wp + data.len() as u64, Ordering::Release);
+            true
+        }
+
+        fn consume_into(&self, out: &mut [u8]) -> bool {
+            if self.available() < out.len() {
+                return false;
+            }
+            let rp = self.read_pos.load(Ordering::Relaxed);
+            let start = (rp as usize) & self.mask;
+            let first = out.len().min(self.cap - start);
+            unsafe {
+                let base = (*self.buf.get()).as_ptr();
+                ptr::copy_nonoverlapping(base.add(start), out.as_mut_ptr(), first);
+                if first < out.len() {
+                    ptr::copy_nonoverlapping(base, out.as_mut_ptr().add(first), out.len() - first);
+                }
+            }
+            self.read_pos.store(rp + out.len() as u64, Ordering::Release);
+            true
+        }
+
+        fn skip(&self, bytes: usize) -> bool {
+            if self.available() < bytes {
+                return false;
+            }
+            let rp = self.read_pos.load(Ordering::Relaxed);
+            self.read_pos.store(rp + bytes as u64, Ordering::Release);
+            true
+        }
+    }
+
+    struct NativeShared {
+        ring: ByteRing,
+        event_fd: c_int,
+        failed: AtomicBool,
+    }
+
+    impl NativeShared {
+        fn new(chunk_bytes: usize) -> io::Result<Self> {
+            let event_fd = sys::create_eventfd()?;
+            let cap = chunk_bytes.saturating_mul(16).max(4096);
+            Ok(Self {
+                ring: ByteRing::new(cap),
+                event_fd,
+                failed: AtomicBool::new(false),
+            })
+        }
+
+        fn signal(&self) {
+            sys::signal_eventfd(self.event_fd);
+        }
+
+        extern "C" fn on_data(user: *mut c_void, data: *const u8, len: usize) {
+            if data.is_null() || len == 0 {
+                return;
+            }
+            let shared = unsafe { &*(user as *const NativeShared) };
+            let slice = unsafe { std::slice::from_raw_parts(data, len) };
+            let _ = shared.ring.push(slice);
+            shared.signal();
+        }
+
+        extern "C" fn on_event(user: *mut c_void, code: c_int) {
+            if code == 0 {
+                return;
+            }
+            let shared = unsafe { &*(user as *const NativeShared) };
+            shared.failed.store(true, Ordering::Release);
+            shared.signal();
+        }
+    }
+
+    impl Drop for NativeShared {
+        fn drop(&mut self) {
+            sys::close_fd(self.event_fd);
+        }
+    }
+
+    extern "C" {
+        fn psr_pw_capture_start(
+            rate: c_int,
+            channels: c_int,
+            latency_frames: c_int,
+            target: *const c_char,
+            capture_sink: c_int,
+            resample_quality: c_int,
+            data_cb: extern "C" fn(*mut c_void, *const u8, usize),
+            event_cb: extern "C" fn(*mut c_void, c_int),
+            user: *mut c_void,
+            errbuf: *mut c_char,
+            errlen: usize,
+        ) -> *mut c_void;
+        fn psr_pw_capture_stop(handle: *mut c_void);
+    }
+
+    pub struct NativeSession {
+        handle: *mut c_void,
+        shared: Box<NativeShared>,
+    }
+
+    impl NativeSession {
+        pub fn start(
+            cfg: &Config,
+            frames_per_chunk: usize,
+            chunk_bytes: usize,
+        ) -> io::Result<Self> {
+            let shared = Box::new(NativeShared::new(chunk_bytes)?);
+            let (target, capture_sink) = match cfg.source.as_str() {
+                "@DEFAULT_MONITOR@" | "@DEFAULT_SINK@" | "" => (None, true),
+                "@DEFAULT_SOURCE@" => (None, false),
+                other => (Some(other), false),
+            };
+            let target_c = match target {
+                Some(name) => Some(CString::new(name).map_err(|_| {
+                    io::Error::new(ErrorKind::InvalidInput, "source name contains NUL")
+                })?),
+                None => None,
+            };
+            let latency = cfg
+                .node_latency_frames
+                .unwrap_or(frames_per_chunk.max(1) as u32) as c_int;
+            let quality = cfg.resample_quality.map(|q| q as c_int).unwrap_or(-1);
+            let mut errbuf = [0 as c_char; 256];
+            let user = (&*shared as *const NativeShared as *mut NativeShared) as *mut c_void;
+            let handle = unsafe {
+                psr_pw_capture_start(
+                    cfg.rate as c_int,
+                    cfg.channels as c_int,
+                    latency,
+                    target_c.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                    if capture_sink { 1 } else { 0 },
+                    quality,
+                    NativeShared::on_data,
+                    NativeShared::on_event,
+                    user,
+                    errbuf.as_mut_ptr(),
+                    errbuf.len(),
+                )
+            };
+            if handle.is_null() {
+                let msg = unsafe { CStr::from_ptr(errbuf.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                return Err(io::Error::new(
+                    ErrorKind::Other,
+                    if msg.is_empty() {
+                        "PipeWire capture failed".to_string()
+                    } else {
+                        msg
+                    },
+                ));
+            }
+            Ok(Self { handle, shared })
+        }
+
+        fn crossfade_tail(from: &[u8], to: &mut [u8], frames: usize, channels: usize) {
+            for i in 0..frames * channels {
+                let j = i * 2;
+                let a = i16::from_le_bytes([from[j], from[j + 1]]) as f32;
+                let b = i16::from_le_bytes([to[j], to[j + 1]]) as f32;
+                let g = ((i / channels) + 1) as f32 / frames as f32;
+                let v = (a + (b - a) * g).round().clamp(-32768.0, 32767.0) as i16;
+                let bytes = v.to_le_bytes();
+                to[j] = bytes[0];
+                to[j + 1] = bytes[1];
+            }
+        }
+
+        pub fn run<W: Write>(
+            &mut self,
+            cfg: &Config,
+            stream: &mut W,
+            target_desc: &str,
+            frames_per_chunk: usize,
+            chunk_bytes: usize,
+        ) -> io::Result<()> {
+            send_format_packet(stream, cfg.rate, cfg.channels)?;
+            let latency = cfg
+                .node_latency_frames
+                .unwrap_or(frames_per_chunk.max(1) as u32);
+            if !cfg.quiet {
+                eprintln!(
+                    "[connected] {} | {} Hz {} ch | chunk={} ms ({} B) | capture=pipewire | node_latency={}/{}",
+                    target_desc, cfg.rate, cfg.channels, cfg.chunk_ms, chunk_bytes, latency, cfg.rate
+                );
+            }
+
+            let pkt_len = (1 + chunk_bytes) as u32;
+            let mut frame_buf = vec![0u8; 5 + chunk_bytes];
+            frame_buf[0..4].copy_from_slice(&pkt_len.to_be_bytes());
+            frame_buf[4] = 2;
+
+            let channels = cfg.channels as usize;
+            let tail_frames = 64usize.min(frames_per_chunk.max(1));
+            let tail_bytes = tail_frames * channels * 2;
+            let mut prev_tail = vec![0u8; tail_bytes];
+            let mut have_prev = false;
+            let max_backlog = chunk_bytes.saturating_mul(8);
+
+            let mut packets: u64 = 0;
+            let mut bytes_sent: u64 = 0;
+            let mut dropped_chunks: u64 = 0;
+            let mut last_stats = Instant::now();
+            let stats_dur = Duration::from_secs(cfg.stats_interval);
+
+            while !STOP_REQUESTED.load(Ordering::Relaxed) {
+                if self.shared.failed.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        ErrorKind::ConnectionAborted,
+                        "PipeWire capture stream ended",
+                    ));
+                }
+
+                let avail = self.shared.ring.available();
+                if avail < chunk_bytes {
+                    match sys::wait_eventfd(self.shared.event_fd) {
+                        Ok(()) => continue,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {
+                            if STOP_REQUESTED.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+
+                let mut did_drop = false;
+                if avail > max_backlog {
+                    let total_chunks = avail / chunk_bytes;
+                    let drop_chunks = total_chunks.saturating_sub(1);
+                    if drop_chunks > 0 {
+                        if self.shared.ring.skip(drop_chunks * chunk_bytes) {
+                            dropped_chunks += drop_chunks as u64;
+                            did_drop = true;
+                        }
+                    }
+                }
+
+                if !self.shared.ring.consume_into(&mut frame_buf[5..]) {
+                    continue;
+                }
+
+                if did_drop && have_prev {
+                    Self::crossfade_tail(
+                        &prev_tail,
+                        &mut frame_buf[5..5 + tail_bytes],
+                        tail_frames,
+                        channels,
+                    );
+                }
+                let end = 5 + chunk_bytes;
+                prev_tail.copy_from_slice(&frame_buf[end - tail_bytes..end]);
+                have_prev = true;
+
+                write_all_interruptible(stream, &frame_buf)?;
+                packets += 1;
+                bytes_sent += chunk_bytes as u64;
+
+                if !cfg.quiet && cfg.stats_interval > 0 && last_stats.elapsed() >= stats_dur {
+                    let elapsed = last_stats.elapsed().as_secs_f64();
+                    let kbps = ((bytes_sent as f64) * 8.0 / 1000.0) / elapsed;
+                    eprintln!(
+                        "[stats] pkts={} | {:.1} kbps | drops={}",
+                        packets, kbps, dropped_chunks
+                    );
+                    bytes_sent = 0;
+                    last_stats = Instant::now();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for NativeSession {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe { psr_pw_capture_stop(self.handle) };
+                self.handle = ptr::null_mut();
+            }
+            let _ = &self.shared;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn byte_ring_wraps_and_preserves_order() {
+            let ring = ByteRing::new(4096);
+            let first: Vec<u8> = (0..2000).map(|i| (i % 251) as u8).collect();
+            assert!(ring.push(&first));
+            let mut head = vec![0u8; 1800];
+            assert!(ring.consume_into(&mut head));
+            assert_eq!(head, first[..1800]);
+            let second: Vec<u8> = (0..3000).map(|i| ((i * 7) % 251) as u8).collect();
+            assert!(ring.push(&second));
+            let mut body = vec![0u8; 3200];
+            assert!(ring.consume_into(&mut body));
+            assert_eq!(&body[..200], &first[1800..]);
+            assert_eq!(&body[200..], &second[..3000]);
+        }
+
+        #[test]
+        fn byte_ring_backlog_trim_keeps_newest_chunk() {
+            let ring = ByteRing::new(4096);
+            for chunk in 0..8u8 {
+                let data = vec![chunk; 384];
+                assert!(ring.push(&data));
+            }
+            assert_eq!(ring.available(), 8 * 384);
+            assert!(ring.skip(7 * 384));
+            let mut last = vec![0u8; 384];
+            assert!(ring.consume_into(&mut last));
+            assert_eq!(last, vec![7u8; 384]);
+            assert_eq!(ring.available(), 0);
+        }
+
+        #[test]
+        fn crossfade_reaches_new_tail_without_jump() {
+            let from = [1000i16, 1000, 1000, 1000];
+            let mut from_bytes = Vec::new();
+            for sample in from {
+                from_bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            let to = [3000i16, 3000, 3000, 3000];
+            let mut to_bytes = Vec::new();
+            for sample in to {
+                to_bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            NativeSession::crossfade_tail(&from_bytes, &mut to_bytes, 4, 1);
+            let out: Vec<i16> = to_bytes
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            assert_eq!(out, vec![1500, 2000, 2500, 3000]);
+        }
+    }
+}
+
+#[cfg(not(all(has_pipewire, target_os = "linux")))]
+mod native {
+    use super::*;
+
+    pub struct NativeSession;
+
+    impl NativeSession {
+        pub fn start(
+            _cfg: &Config,
+            _frames_per_chunk: usize,
+            _chunk_bytes: usize,
+        ) -> io::Result<Self> {
+            Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "native PipeWire capture support was not built",
+            ))
+        }
+
+        pub fn run<W: Write>(
+            &mut self,
+            _cfg: &Config,
+            _stream: &mut W,
+            _target_desc: &str,
+            _frames_per_chunk: usize,
+            _chunk_bytes: usize,
+        ) -> io::Result<()> {
+            unreachable!()
+        }
+    }
 }
 
 fn run_session_stream<W: Write>(
@@ -402,7 +915,35 @@ fn run_session_stream<W: Write>(
     target_desc: &str,
     frames_per_chunk: usize,
     chunk_bytes: usize,
-    quickack_fd: Option<i32>,
+) -> io::Result<()> {
+    if cfg.backend != Backend::Parec {
+        match native::NativeSession::start(cfg, frames_per_chunk, chunk_bytes) {
+            Ok(mut session) => {
+                let result = session.run(cfg, stream, target_desc, frames_per_chunk, chunk_bytes);
+                drop(session);
+                return result;
+            }
+            Err(e) => {
+                if cfg.backend == Backend::PipeWire {
+                    return Err(e);
+                }
+                if !cfg.quiet {
+                    eprintln!(
+                        "[capture] native PipeWire unavailable ({e}); falling back to parec"
+                    );
+                }
+            }
+        }
+    }
+    run_parec_session_stream(cfg, stream, target_desc, frames_per_chunk, chunk_bytes)
+}
+
+fn run_parec_session_stream<W: Write>(
+    cfg: &Config,
+    stream: &mut W,
+    target_desc: &str,
+    frames_per_chunk: usize,
+    chunk_bytes: usize,
 ) -> io::Result<()> {
     send_format_packet(stream, cfg.rate, cfg.channels)?;
 
@@ -410,7 +951,7 @@ fn run_session_stream<W: Write>(
 
     if !cfg.quiet {
         eprintln!(
-            "[connected] {} | {} Hz {} ch | chunk={} ms ({} B) | capture_lat={} ms",
+            "[connected] {} | {} Hz {} ch | chunk={} ms ({} B) | capture=parec | capture_lat={} ms",
             target_desc, cfg.rate, cfg.channels, cfg.chunk_ms, chunk_bytes, cfg.capture_latency_ms
         );
     }
@@ -432,13 +973,6 @@ fn run_session_stream<W: Write>(
 
         packets += 1;
         bytes_sent += chunk_bytes as u64;
-
-        #[cfg(target_os = "linux")]
-        if let Some(fd) = quickack_fd {
-            if (packets & 31) == 0 {
-                sys::set_sock_int(fd, sys::IPPROTO_TCP, sys::TCP_QUICKACK, 1);
-            }
-        }
 
         if !cfg.quiet && cfg.stats_interval > 0 && last_stats.elapsed() >= stats_dur {
             let elapsed = last_stats.elapsed().as_secs_f64();
@@ -806,7 +1340,6 @@ fn run_usb_session(cfg: &Config) -> io::Result<()> {
         &format!("usbmuxd USB :{}", cfg.port),
         frames_per_chunk,
         chunk_bytes,
-        None,
     )
 }
 fn main() {
@@ -944,5 +1477,22 @@ mod tests {
         let req = usbmux_connect_request(7, 8766);
         assert!(req.contains("<key>DeviceID</key><integer>7</integer>"));
         assert!(req.contains("<key>PortNumber</key><integer>15906</integer>"));
+    }
+
+    #[test]
+    fn default_chunk_is_two_ms_stereo_s16() {
+        let cfg = Config::default();
+        let (frames, bytes) = calc_chunk(&cfg);
+        assert_eq!(frames, 96);
+        assert_eq!(bytes, 384);
+        assert_eq!(cfg.backend, Backend::Auto);
+    }
+
+    #[test]
+    fn parses_capture_backend() {
+        assert_eq!(Backend::parse("auto").unwrap(), Backend::Auto);
+        assert_eq!(Backend::parse("pipewire").unwrap(), Backend::PipeWire);
+        assert_eq!(Backend::parse("parec").unwrap(), Backend::Parec);
+        assert!(Backend::parse("other").is_err());
     }
 }

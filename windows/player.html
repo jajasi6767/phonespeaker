@@ -33,15 +33,15 @@
   <input id="vol" type="range" min="0" max="100" value="100">
 </div>
 <div class="row">
-  <label><span>Delay buffer</span><span id="latv">60 ms</span></label>
-  <input id="lat" type="range" min="20" max="400" step="10" value="60">
+  <label><span>Delay buffer</span><span id="latv">40 ms</span></label>
+  <input id="lat" type="range" min="20" max="400" step="10" value="40">
 </div>
 <div id="stats"></div>
 <div class="tip">Keep this page open and the screen on. If you hear crackles, raise the delay buffer.</div>
 <script>
 const $ = id => document.getElementById(id);
 let ctx = null, gain = null, ws = null, rate = 48000, nextTime = 0, running = false, retryTimer = null;
-let target = 0.06, gaps = 0, skips = 0, rtt = null, bytes = 0, lastPkt = 0;
+let target = 0.04, gaps = 0, skips = 0, rtt = null, bytes = 0, lastPkt = 0;
 
 const saved = JSON.parse(localStorage.getItem('pcspk') || '{}');
 if (saved.vol != null) $('vol').value = saved.vol;

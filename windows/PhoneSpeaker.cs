@@ -159,10 +159,12 @@ namespace PhoneSpeaker
             Console.WriteLine();
 
             var capture = new Thread(CaptureLoop) { IsBackground = true };
+            capture.Priority = ThreadPriority.AboveNormal;
             capture.Start();
 
             Console.WriteLine("USB cable: open the PC Speaker app on the iPhone; it connects by itself.");
             var usb = new Thread(UsbLoop) { IsBackground = true };
+            usb.Priority = ThreadPriority.AboveNormal;
             usb.Start();
 
             while (true)
@@ -201,6 +203,7 @@ namespace PhoneSpeaker
             try
             {
                 tc.NoDelay = true;
+                tc.Client.SendBufferSize = 4096;
                 NetworkStream ns = tc.GetStream();
                 ns.ReadTimeout = 10000;
                 string head = ReadHead(ns);
@@ -286,6 +289,8 @@ namespace PhoneSpeaker
         // Sends audio to one connected phone until it goes away.
         static void ServeClient(Client c)
         {
+            if (Thread.CurrentThread.Priority < ThreadPriority.AboveNormal)
+                Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
             NetworkStream ns = c.Stream;
             Console.WriteLine("[+] Connected: " + c.Name);
             byte[] hello = Encoding.ASCII.GetBytes("{\"rate\":" + currentRate + ",\"ch\":2}");
@@ -429,7 +434,7 @@ namespace PhoneSpeaker
                 try { status = UsbOnce(); }
                 catch (Exception e) { status = "USB problem: " + e.Message; }
                 if (status != last) { Console.WriteLine("USB: " + status); last = status; }
-                Thread.Sleep(2000);
+                Thread.Sleep(500);
             }
         }
 
@@ -445,6 +450,7 @@ namespace PhoneSpeaker
                     return "Apple's USB service isn't running. Plug in the iPhone and unlock it; keep the Apple Devices app open (or install iTunes from apple.com).";
                 }
                 mux.NoDelay = true;
+                mux.Client.SendBufferSize = 4096;
                 NetworkStream ns = mux.GetStream();
                 ns.ReadTimeout = 5000;
 
@@ -473,6 +479,7 @@ namespace PhoneSpeaker
                 mux = new TcpClient();
                 mux.Connect(IPAddress.Loopback, 27015);
                 mux.NoDelay = true;
+                mux.Client.SendBufferSize = 4096;
                 ns = mux.GetStream();
                 ns.ReadTimeout = 5000;
                 MuxSend(ns, 2, MuxPlist("Connect", deviceId));

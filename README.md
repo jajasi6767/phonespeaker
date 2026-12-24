@@ -23,7 +23,7 @@ and plays it through its speaker. usbmux carries the connection over USB without
 ## Features
 
 - USB audio. No Wi-Fi, hotspot, or SIM needed.
-- About 30 ms of jitter buffer by default, adjustable from 5 to 200 ms. Total delay also depends on the sender and audio hardware.
+- 20 ms jitter buffer by default on iPhone, adjustable from 5 to 200 ms. Total delay also depends on the sender and audio hardware.
 - Keeps playing with the screen locked and the silent switch on.
 - Auto-reconnect support. The receiver stays ready for the sender to reconnect.
 - Live stats for buffered audio, underruns, and dropped audio.
@@ -31,7 +31,7 @@ and plays it through its speaker. usbmux carries the connection over USB without
 ## Status
 
 - iPhone receiver: ✅ tested on iPhone 14 Pro (iOS 27) over USB. Also tested in the simulator.
-- Rust low-latency sender: [`rust-sender/`](rust-sender/). Captures PipeWire/PulseAudio output and sends it over TCP/Wi-Fi or directly through usbmuxd over USB (`--usb`).
+- Rust low-latency sender: [`rust-sender/`](rust-sender/). Captures PipeWire output in-process (native `pw_stream`; `parec` fallback with `--backend parec`) and sends it over TCP/Wi-Fi or directly through usbmuxd over USB (`--usb`).
 - Windows sender: [`windows/`](windows/). Captures PC audio with WASAPI loopback and sends it through Apple's usbmux service. Tested on Windows 11 over USB.
 - macOS test tone sender: [`tools/usb_test_sender.py`](tools/usb_test_sender.py). Sends tones so you can check the USB connection.
 
@@ -124,6 +124,7 @@ replaces the previous connection. A sender should reconnect after a USB disconne
 
 ## Tips
 
+- Rust sender: `--backend auto` prefers native PipeWire capture and falls back to `parec`; `--backend pipewire` forces native capture; `--backend parec` uses the legacy capture path. Native capture avoids the helper process and pipe, and trims congestion in 64-frame crossfaded chunks instead of letting stale audio accumulate.
 - Set the PC's output to a silent device that your sender can capture through WASAPI loopback. This avoids hearing an echo from both the PC and iPhone speakers.
 - Lower the buffer for games. Raise it if you hear crackles or see underruns.
 - The buffer setting is a jitter buffer, not a measurement of total audio delay.
@@ -139,7 +140,7 @@ Config/
   Local.xcconfig                 Your signing values (ignored by Git)
 docs/icon.png                    README icon
 windows/                         Windows sender (PhoneSpeaker.exe source, build.cmd)
-rust-sender/                     Rust Linux sender (PipeWire/PulseAudio, USB usbmuxd or TCP/Wi-Fi)
+rust-sender/                     Rust Linux sender (native PipeWire + parec fallback, USB usbmuxd or TCP/Wi-Fi)
 tools/
   usb_test_sender.py             macOS USB test tone sender
   make_icon.swift                1024px icon generator

@@ -36,7 +36,7 @@ The result is `PhoneSpeaker.exe`. The web player page is built into the exe.
 4. Run `PhoneSpeaker.exe` and keep its window open. Close the window to stop.
 
 The window shows `[+] Connected: iPhone app over USB cable` when audio is flowing.
-The sender retries every 2 seconds, so the order of steps 2–4 does not matter.
+The sender retries every 0.5 seconds, so the order of steps 2–4 does not matter.
 If the USB connection is not ready, the window says what is missing.
 
 ## Avoid the echo
