@@ -5,3 +5,4 @@ xcuserdata/
 build-sim/
 build-device/
 Config/Local.xcconfig
+rust-sender/target/
