@@ -1,0 +1,38 @@
+name: Build Rust Sender
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: >-
+        -C target-cpu=x86-64-v2
+        -C link-arg=-Wl,-O1
+        -C link-arg=-Wl,--sort-common
+        -C link-arg=-Wl,--as-needed
+        -C link-arg=-Wl,-z,pack-relative-relocs
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        working-directory: rust-sender
+        run: cargo test --release
+
+      - name: Build release sender
+        working-directory: rust-sender
+        run: cargo build --release
+
+      - name: Upload sender binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: phonespeaker-sender-linux-x86_64
+          path: rust-sender/target/release/phonespeaker-sender
+          if-no-files-found: error

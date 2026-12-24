@@ -109,7 +109,7 @@ namespace PhoneSpeaker
         {
             lock (Queue)
             {
-                if (Queue.Count > 100) Queue.Dequeue(); // phone is too slow: drop oldest
+                if (Queue.Count > 12) Queue.Dequeue(); // phone is too slow: drop oldest to cap latency
                 Queue.Enqueue(frame);
             }
             Signal.Set();
@@ -127,10 +127,12 @@ namespace PhoneSpeaker
         static string deviceFilter;
 
         [DllImport("ole32.dll")] static extern int PropVariantClear(ref PROPVARIANT pvar);
+        [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint uPeriod);
 
         [MTAThread]
         static int Main(string[] args)
         {
+            timeBeginPeriod(1);
             int port = 8765;
             for (int i = 0; i < args.Length; i++)
             {
@@ -665,7 +667,8 @@ namespace PhoneSpeaker
                 Marshal.Copy(new IntPtr(fmt.ToInt64() + 24), g, 0, 16);
                 isFloat = new Guid(g) == new Guid("00000003-0000-0010-8000-00aa00389b71");
             }
-            try { Check(ac.Initialize(0, AUDCLNT_STREAMFLAGS_LOOPBACK, 2000000, 0, fmt, IntPtr.Zero), "Initialize"); }
+            // 0 requests the minimum shared-mode buffer size required by the audio engine.
+            try { Check(ac.Initialize(0, AUDCLNT_STREAMFLAGS_LOOPBACK, 0, 0, fmt, IntPtr.Zero), "Initialize"); }
             finally { Marshal.FreeCoTaskMem(fmt); }
 
             Guid iidCapture = typeof(IAudioCaptureClient).GUID;
@@ -697,7 +700,7 @@ namespace PhoneSpeaker
                             nextDeviceCheck = Environment.TickCount + 1000;
                             if (DefaultId(en) != devId) { Console.WriteLine("Windows default output changed - switching."); return; }
                         }
-                        Thread.Sleep(2);
+                        Thread.Sleep(1);
                         continue;
                     }
                     while (packet > 0)

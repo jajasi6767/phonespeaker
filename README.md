@@ -23,7 +23,7 @@ and plays it through its speaker. usbmux carries the connection over USB without
 ## Features
 
 - USB audio. No Wi-Fi, hotspot, or SIM needed.
-- About 30 ms of jitter buffer by default, adjustable from 10 to 200 ms. Total delay also depends on the sender and audio hardware.
+- About 30 ms of jitter buffer by default, adjustable from 5 to 200 ms. Total delay also depends on the sender and audio hardware.
 - Keeps playing with the screen locked and the silent switch on.
 - Auto-reconnect support. The receiver stays ready for the sender to reconnect.
 - Live stats for buffered audio, underruns, and dropped audio.
@@ -31,6 +31,7 @@ and plays it through its speaker. usbmux carries the connection over USB without
 ## Status
 
 - iPhone receiver: ✅ tested on iPhone 14 Pro (iOS 27) over USB. Also tested in the simulator.
+- Rust low-latency sender: [`rust-sender/`](rust-sender/). Captures PipeWire/PulseAudio output and sends it over TCP/Wi-Fi or directly through usbmuxd over USB (`--usb`).
 - Windows sender: [`windows/`](windows/). Captures PC audio with WASAPI loopback and sends it through Apple's usbmux service. Tested on Windows 11 over USB.
 - macOS test tone sender: [`tools/usb_test_sender.py`](tools/usb_test_sender.py). Sends tones so you can check the USB connection.
 
@@ -110,7 +111,7 @@ TCP may split a message across reads or combine several messages in one read.
 | Type | Payload |
 | --- | --- |
 | `1` | UTF-8 JSON, for example `{"rate":48000,"ch":2}`. `rate` must be 8000–192000 Hz, inclusive. `ch` must be `1` or `2`; it defaults to `2` when omitted. |
-| `2` | PCM: 16-bit signed little-endian samples, interleaved by channel. About 10 ms of audio per message is recommended. |
+| `2` | PCM: 16-bit signed little-endian samples, interleaved by channel. 2–5 ms of audio per message is recommended for lowest latency; 10 ms also works. |
 
 Each connection starts at **48000 Hz, 2 channels**. Send a type 1 message before
 audio if you use a different format. Invalid format messages are ignored.
@@ -138,6 +139,7 @@ Config/
   Local.xcconfig                 Your signing values (ignored by Git)
 docs/icon.png                    README icon
 windows/                         Windows sender (PhoneSpeaker.exe source, build.cmd)
+rust-sender/                     Rust Linux sender (PipeWire/PulseAudio, USB usbmuxd or TCP/Wi-Fi)
 tools/
   usb_test_sender.py             macOS USB test tone sender
   make_icon.swift                1024px icon generator
